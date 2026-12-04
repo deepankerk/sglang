@@ -5,8 +5,10 @@ import ctypes.util
 import json
 import logging
 import math
+import mmap
 import os
 import resource
+import threading
 import time
 import weakref
 from collections import defaultdict
@@ -561,10 +563,202 @@ def alloc_with_host_register(
         assert device == "cpu", f"HiCache host pools are CPU memory; got {device!r}"
         _log_hip_owned_host_pool()
         return _alloc_hip_host_tensor(dims=dims, dtype=dtype)
+    if pin_memory:
+        buffer = _take_host_pool_prefetch(
+            dims, dtype, allocator, registration_granularity_bytes
+        )
+        if buffer is not None:
+            return buffer
     buffer = allocator.allocate(dims, dtype=dtype, device=device)
     if pin_memory:
         _cuda_host_register(buffer, registration_granularity_bytes)
     return buffer
+
+
+# A fixed --hicache-size pool needs at most hicache_size GB plus one page.
+_HOST_POOL_PREFETCH_SLACK_BYTES = 256 * 1024**2
+
+
+class _HostPoolPrefetch:
+    """Allocate, cudaHostRegister and mlock one host buffer in a side thread."""
+
+    def __init__(self, nbytes: int, device: Optional[int]):
+        self.nbytes = nbytes
+        self._buffer: Optional[torch.Tensor] = None
+        self._error: Optional[BaseException] = None
+        self._thread = threading.Thread(
+            target=self._run, args=(device,), name="hicache-host-prefetch", daemon=True
+        )
+        self._thread.start()
+
+    def _run(self, device: Optional[int]) -> None:
+        try:
+            tic = time.perf_counter()
+            if device is not None:
+                # The CUDA current device is per thread.
+                torch.cuda.set_device(device)
+            buffer = HostTensorAllocator().allocate(
+                (self.nbytes,), dtype=torch.uint8, device="cpu"
+            )
+            _cuda_host_register(buffer)
+            self._buffer = buffer
+            logger.info(
+                "HiCache host pool prefetch: %.2f GB ready in %.2f s.",
+                self.nbytes / 1e9,
+                time.perf_counter() - tic,
+            )
+        except BaseException as e:
+            self._error = e
+
+    def matches(self, nbytes: int, allocator) -> bool:
+        return type(allocator) is HostTensorAllocator and (
+            self.nbytes // 2 < nbytes <= self.nbytes
+        )
+
+    def result(self) -> torch.Tensor:
+        self._thread.join()
+        if self._error is not None:
+            raise RuntimeError("HiCache host pool prefetch failed") from self._error
+        return self._buffer
+
+
+_host_pool_prefetches: list[_HostPoolPrefetch] = []
+
+
+def start_host_pool_prefetch(
+    host_size_gb: float, device: Optional[int], extra_gb: float = 0.0
+) -> None:
+    """Start side-thread allocations for fixed-size HiCache host pools.
+
+    Call on the main thread before weight load. One buffer covers the KV pool
+    (at most host_size_gb plus one page); ``extra_gb`` adds a second buffer
+    for a sidecar pool such as the DSA indexer. The threads run no
+    collectives; sync_fixed_hicache_size still runs on the main thread when
+    the pools are built. A pool takes a buffer only if its size fits.
+    """
+    if _host_pool_prefetches or host_size_gb <= 0:
+        return
+    for size_gb in (host_size_gb, extra_gb):
+        if size_gb <= 0:
+            continue
+        nbytes = int(size_gb * 1e9) + _HOST_POOL_PREFETCH_SLACK_BYTES
+        nbytes = -(-nbytes // mmap.PAGESIZE) * mmap.PAGESIZE
+        _host_pool_prefetches.append(_HostPoolPrefetch(nbytes, device))
+
+
+def _find_host_pool_prefetch(nbytes: int, allocator) -> Optional[_HostPoolPrefetch]:
+    fits = [p for p in _host_pool_prefetches if p.matches(nbytes, allocator)]
+    return min(fits, key=lambda p: p.nbytes, default=None)
+
+
+def host_pool_prefetch_bytes(nbytes: int, allocator) -> int:
+    """Host bytes a pending prefetch holds for a pool of ``nbytes``."""
+    prefetch = _find_host_pool_prefetch(nbytes, allocator)
+    return prefetch.nbytes if prefetch is not None else 0
+
+
+def _take_host_pool_prefetch(
+    dims: tuple,
+    dtype: torch.dtype,
+    allocator,
+    registration_granularity_bytes: int | None,
+) -> Optional[torch.Tensor]:
+    nbytes = math.prod(dims) * dtype.itemsize
+    prefetch = _find_host_pool_prefetch(nbytes, allocator)
+    if prefetch is None:
+        return None
+    _host_pool_prefetches.remove(prefetch)
+    raw = prefetch.result()
+    ranges = getattr(raw, _CUDA_HOST_REGISTERED_RANGES_ATTR, [])
+    base = raw.data_ptr()
+    if registration_granularity_bytes is not None and any(
+        (ptr - base) % registration_granularity_bytes for ptr, _ in ranges
+    ):
+        logger.warning(
+            "HiCache host pool prefetch: registration boundaries do not match "
+            "the copy granularity; allocating the pool again."
+        )
+        _cuda_host_unregister(raw)
+        return None
+    buffer = raw[:nbytes].view(dtype).view(dims)
+    # destroy() releases the whole prefetched mapping through this view.
+    setattr(buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, ranges)
+    locked_range = getattr(raw, _HOST_LOCKED_RANGE_ATTR, None)
+    if locked_range is not None:
+        setattr(buffer, _HOST_LOCKED_RANGE_ATTR, locked_range)
+    return buffer
+
+
+_hicache_jit_prewarm: Optional[threading.Thread] = None
+
+
+def start_hicache_jit_prewarm(device: Optional[int]) -> None:
+    """Build the HiCache JIT kernel in a side thread. Call before weight load.
+
+    A failure only logs a warning: the host pools then build or skip the
+    kernel on first use, as without the prewarm.
+    """
+    global _hicache_jit_prewarm
+    if _hicache_jit_prewarm is not None:
+        return
+
+    def run() -> None:
+        try:
+            tic = time.perf_counter()
+            if device is not None:
+                # The CUDA current device is per thread.
+                torch.cuda.set_device(device)
+            from sglang.kernels.ops.kvcache.hicache import (
+                prewarm_hicache_jit_kernels,
+            )
+
+            prewarm_hicache_jit_kernels()
+            logger.info(
+                "HiCache JIT kernel prewarm done in %.2f s.",
+                time.perf_counter() - tic,
+            )
+        except Exception:
+            logger.warning(
+                "HiCache JIT kernel prewarm failed; the host pools build it on "
+                "first use.",
+                exc_info=True,
+            )
+
+    _hicache_jit_prewarm = threading.Thread(
+        target=run, name="hicache-jit-prewarm", daemon=True
+    )
+    _hicache_jit_prewarm.start()
+
+
+def wait_hicache_jit_prewarm() -> None:
+    """Join the prewarm thread. Call on the main thread before the host pools exist.
+
+    The JIT module cache (cache_once) is not thread-safe, so the pools must
+    not load a kernel while the prewarm thread can still write it.
+    """
+    global _hicache_jit_prewarm
+    thread, _hicache_jit_prewarm = _hicache_jit_prewarm, None
+    if thread is None:
+        return
+    tic = time.perf_counter()
+    thread.join()
+    logger.info("HiCache JIT kernel prewarm wait: %.2f s.", time.perf_counter() - tic)
+
+
+def release_host_pool_prefetch() -> None:
+    """Free prefetched buffers that no pool took. Call after the pools exist."""
+    while _host_pool_prefetches:
+        prefetch = _host_pool_prefetches.pop()
+        try:
+            raw = prefetch.result()
+        except RuntimeError:
+            logger.warning("Unused HiCache host pool prefetch failed.", exc_info=True)
+            continue
+        logger.warning(
+            "HiCache host pool prefetch (%.2f GB) was not used; freeing it.",
+            prefetch.nbytes / 1e9,
+        )
+        _cuda_host_unregister(raw)
 
 
 def alloc_with_pin_memory(

@@ -1,6 +1,7 @@
 import ctypes
 import gc
 import os
+import threading
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -368,6 +369,204 @@ class TestHiCacheHostRegister(unittest.TestCase):
         # An empty tensor has data_ptr() == 0 on every backend and is not a failure.
         empty = _FakeBuffer(0, 0)
         self.assertIs(alloc(empty), empty)
+
+
+class TestHostPoolPrefetch(unittest.TestCase):
+    MIB = 1024**2
+
+    def setUp(self):
+        host_common._host_pool_prefetches.clear()
+        self.registered = []
+        self.unregistered = []
+        self.devices = []
+
+        def fake_register(buffer, registration_granularity_bytes=None):
+            ranges = [(buffer.data_ptr(), buffer.numel())]
+            if registration_granularity_bytes is None and buffer.numel() > 3 * self.MIB:
+                ranges = [
+                    (buffer.data_ptr(), 3 * self.MIB),
+                    (buffer.data_ptr() + 3 * self.MIB, buffer.numel() - 3 * self.MIB),
+                ]
+            setattr(buffer, host_common._CUDA_HOST_REGISTERED_RANGES_ATTR, ranges)
+            self.registered.append((threading.get_ident(), buffer.data_ptr()))
+
+        for patcher in (
+            mock.patch.object(host_common, "_HOST_POOL_PREFETCH_SLACK_BYTES", 0),
+            mock.patch.object(
+                host_common, "_cuda_host_register", side_effect=fake_register
+            ),
+            mock.patch.object(
+                host_common,
+                "_cuda_host_unregister",
+                side_effect=lambda b: self.unregistered.append(b.data_ptr()),
+            ),
+            mock.patch.object(
+                torch.cuda, "set_device", side_effect=self.devices.append
+            ),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.addCleanup(host_common._host_pool_prefetches.clear)
+
+    def _alloc(self, nbytes, allocator=None, granularity=None):
+        return host_common.alloc_with_host_register(
+            (nbytes // 2,),
+            torch.float16,
+            "cpu",
+            True,
+            allocator or host_common.HostTensorAllocator(),
+            registration_granularity_bytes=granularity,
+        )
+
+    def test_pool_takes_buffer_registered_in_side_thread(self):
+        host_common.start_host_pool_prefetch(4 * self.MIB / 1e9, device=2)
+        self.assertEqual(
+            host_common.host_pool_prefetch_bytes(
+                4 * self.MIB - 4096, host_common.HostTensorAllocator()
+            ),
+            4 * self.MIB,
+        )
+
+        buffer = self._alloc(4 * self.MIB - 4096)
+
+        self.assertEqual(host_common._host_pool_prefetches, [])
+        self.assertEqual(self.devices, [2])
+        self.assertEqual(len(self.registered), 1)
+        thread_id, ptr = self.registered[0]
+        self.assertNotEqual(thread_id, threading.get_ident())
+        self.assertEqual(buffer.shape, ((4 * self.MIB - 4096) // 2,))
+        self.assertEqual(buffer.dtype, torch.float16)
+        self.assertEqual(buffer.data_ptr(), ptr)
+        self.assertEqual(
+            getattr(buffer, host_common._CUDA_HOST_REGISTERED_RANGES_ATTR),
+            [(ptr, 3 * self.MIB), (ptr + 3 * self.MIB, self.MIB)],
+        )
+        buffer.fill_(1)
+        self.assertTrue(bool((buffer == 1).all()))
+
+    def test_side_thread_error_is_raised_where_the_pool_takes_it(self):
+        with mock.patch.object(
+            host_common.HostTensorAllocator,
+            "allocate",
+            side_effect=OSError("injected ENOMEM"),
+        ):
+            host_common.start_host_pool_prefetch(4 * self.MIB / 1e9, device=None)
+            with self.assertRaisesRegex(RuntimeError, "prefetch failed") as ctx:
+                self._alloc(4 * self.MIB)
+        self.assertIsInstance(ctx.exception.__cause__, OSError)
+        self.assertEqual(host_common._host_pool_prefetches, [])
+
+    def test_other_sizes_and_allocators_allocate_normally(self):
+        host_common.start_host_pool_prefetch(4 * self.MIB / 1e9, device=None)
+        prefetch_ptr = host_common._host_pool_prefetches[0].result().data_ptr()
+
+        small = self._alloc(self.MIB)
+        shm = host_common.ShmHostTensorAllocator()
+        self.assertEqual(host_common.host_pool_prefetch_bytes(4 * self.MIB, shm), 0)
+        self.assertNotEqual(small.data_ptr(), prefetch_ptr)
+        self.assertEqual(len(host_common._host_pool_prefetches), 1)
+
+        host_common.release_host_pool_prefetch()
+        self.assertEqual(host_common._host_pool_prefetches, [])
+        self.assertEqual(self.unregistered, [prefetch_ptr])
+
+    def test_unaligned_registration_boundary_falls_back(self):
+        host_common.start_host_pool_prefetch(4 * self.MIB / 1e9, device=None)
+        prefetch_ptr = host_common._host_pool_prefetches[0].result().data_ptr()
+
+        buffer = self._alloc(4 * self.MIB, granularity=2 * self.MIB)
+
+        self.assertEqual(self.unregistered, [prefetch_ptr])
+        self.assertNotEqual(buffer.data_ptr(), prefetch_ptr)
+        self.assertEqual(host_common._host_pool_prefetches, [])
+
+    def test_sidecar_takes_the_smaller_extra_buffer(self):
+        host_common.start_host_pool_prefetch(
+            8 * self.MIB / 1e9, device=None, extra_gb=2 * self.MIB / 1e9
+        )
+        kv_ptr, extra_ptr = (
+            p.result().data_ptr() for p in host_common._host_pool_prefetches
+        )
+
+        sidecar = self._alloc(2 * self.MIB - 4096)
+        kv = self._alloc(8 * self.MIB - 4096)
+
+        self.assertEqual(sidecar.data_ptr(), extra_ptr)
+        self.assertEqual(kv.data_ptr(), kv_ptr)
+        self.assertEqual(host_common._host_pool_prefetches, [])
+        host_common.release_host_pool_prefetch()
+        self.assertEqual(self.unregistered, [])
+
+    def test_release_without_prefetch_is_a_no_op(self):
+        host_common.release_host_pool_prefetch()
+        self.assertEqual(self.unregistered, [])
+
+
+class TestHicacheJitPrewarm(unittest.TestCase):
+    _PREWARM = "sglang.kernels.ops.kvcache.hicache.prewarm_hicache_jit_kernels"
+
+    def tearDown(self):
+        host_common._hicache_jit_prewarm = None
+
+    def test_prewarm_runs_in_side_thread_on_device(self):
+        seen = {}
+
+        def fake_prewarm():
+            seen["thread"] = threading.current_thread().name
+
+        with (
+            mock.patch(self._PREWARM, fake_prewarm),
+            mock.patch.object(torch.cuda, "set_device") as set_device,
+        ):
+            host_common.start_hicache_jit_prewarm(3)
+            host_common.wait_hicache_jit_prewarm()
+        set_device.assert_called_once_with(3)
+        self.assertEqual(seen["thread"], "hicache-jit-prewarm")
+        self.assertIsNone(host_common._hicache_jit_prewarm)
+
+    def test_failed_prewarm_only_warns(self):
+        def boom():
+            raise RuntimeError("nvcc failed")
+
+        with (
+            mock.patch(self._PREWARM, boom),
+            self.assertLogs(host_common.logger, "WARNING") as logs,
+        ):
+            host_common.start_hicache_jit_prewarm(None)
+            host_common.wait_hicache_jit_prewarm()
+        self.assertIn("prewarm failed", "\n".join(logs.output))
+
+    def test_wait_blocks_until_build_ends(self):
+        release = threading.Event()
+        done = []
+
+        def slow_prewarm():
+            release.wait(5)
+            done.append(True)
+
+        with mock.patch(self._PREWARM, slow_prewarm):
+            host_common.start_hicache_jit_prewarm(None)
+            threading.Timer(0.1, release.set).start()
+            host_common.wait_hicache_jit_prewarm()
+        self.assertEqual(done, [True])
+
+    def test_wait_without_start_is_noop(self):
+        host_common.wait_hicache_jit_prewarm()
+
+    def test_prewarm_builds_tma_module_only_on_sm90_plus(self):
+        from sglang.kernels.ops.kvcache import hicache
+
+        with (
+            mock.patch.object(hicache, "_is_hip", False),
+            mock.patch.object(hicache, "current_arch") as arch,
+            mock.patch.object(hicache, "_jit_hicache_tma_module") as build,
+        ):
+            arch.return_value.is_sm_at_least.return_value = False
+            hicache.prewarm_hicache_jit_kernels()
+            build.assert_not_called()
+            arch.return_value.is_sm_at_least.return_value = True
+            hicache.prewarm_hicache_jit_kernels()
+            build.assert_called_once_with(block_quota=hicache.TMA_BLOCK_QUOTA)
 
 
 if __name__ == "__main__":

@@ -31,6 +31,7 @@ from sglang.srt.mem_cache.pool_host.common import (
     alloc_padded_pages,
     get_allocator_from_storage,
     get_storage_page_align,
+    host_pool_prefetch_bytes,
     make_kernel_ptr_table,
 )
 from sglang.srt.platforms import current_platform
@@ -174,6 +175,8 @@ class DSAIndexerPoolHost(HostKVCache):
         allocation_bytes, available_bytes = host_memory_preflight(
             self.get_mapping_lengths(), self.allocator, self._buffer_device
         )
+        # A pending prefetch already holds this pool's memory.
+        available_bytes += host_pool_prefetch_bytes(allocation_bytes, self.allocator)
         if allocation_bytes > available_bytes:
             raise ValueError(
                 f"Not enough host memory for DSA indexer hierarchical cache. "

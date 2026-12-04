@@ -967,6 +967,12 @@ class Envs:
     # ===================================================================
     # Per-call cudaHostRegister limit in GB.
     SGLANG_HICACHE_HOST_REGISTER_CHUNK_GB = EnvInt(256)
+    # Allocate, register and mlock the fixed-size HiCache host pool, and build
+    # the HiCache JIT kernel, in side threads while weights load and CUDA
+    # graphs capture.
+    SGLANG_HICACHE_HOST_ALLOC_OVERLAP = EnvBool(False)
+    # GB of a second prefetched buffer for a sidecar host pool (e.g. DSA indexer).
+    SGLANG_HICACHE_HOST_ALLOC_OVERLAP_EXTRA_GB = EnvFloat(0.0)
     # Base token count for each MLA/DSA dedup broadcast chunk.
     SGLANG_MLA_DEDUP_CHUNK_TOKENS = EnvInt(2048)
     SGLANG_HICACHE_HF3FS_CONFIG_PATH = EnvStr(None)

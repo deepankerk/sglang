@@ -376,6 +376,12 @@ from sglang.srt.mem_cache.kv.alloc.forward_steps import (
     forward_steps_of,
 )
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracker
+from sglang.srt.mem_cache.pool_host.common import (
+    release_host_pool_prefetch,
+    start_hicache_jit_prewarm,
+    start_host_pool_prefetch,
+    wait_hicache_jit_prewarm,
+)
 from sglang.srt.mem_cache.static_kv_storage import StaticPoolShape, kv_storage_of
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
@@ -652,6 +658,21 @@ class Scheduler(
         # so patching them afterwards is a no-op.
         maybe_revert_pr_fix()
 
+        if (
+            self.enable_hierarchical_cache
+            and envs.SGLANG_HICACHE_HOST_ALLOC_OVERLAP.get()
+            and torch.cuda.is_available()
+            and not torch.version.hip
+        ):
+            # Overlap the host pool prefault, register and mlock with weight
+            # load and CUDA graph capture.
+            start_host_pool_prefetch(
+                self.server_args.hicache_size,
+                get_device().gpu_id,
+                envs.SGLANG_HICACHE_HOST_ALLOC_OVERLAP_EXTRA_GB.get(),
+            )
+            start_hicache_jit_prewarm(get_device().gpu_id)
+
         # Launch a model worker and draft model worker if using speculative decoding
         self.init_model_worker()
 
@@ -660,6 +681,7 @@ class Scheduler(
 
         # Init cache and memory pool
         self.init_kv_event_lora_names()
+        wait_hicache_jit_prewarm()
         result = kv_cache_builder.build_kv_cache(
             server_args=self.server_args,
             model_config=self.model_config,
@@ -689,6 +711,7 @@ class Scheduler(
                 else None
             ),
         )
+        release_host_pool_prefetch()
         self.is_hybrid_swa = result.is_hybrid_swa
         self.is_hybrid_ssm = result.is_hybrid_ssm
         self.sliding_window_size = result.sliding_window_size

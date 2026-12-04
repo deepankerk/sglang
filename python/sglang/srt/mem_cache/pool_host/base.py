@@ -22,6 +22,7 @@ from sglang.srt.mem_cache.pool_host.common import (
     device_uses_allocator,
     get_allocator_from_storage,
     hip_host_memory_is_gtt,
+    host_pool_prefetch_bytes,
 )
 from sglang.srt.mem_cache.pool_host.page_unified import PageUnifiedLayout
 from sglang.srt.mem_cache.storage.mmap.mmap_allocator import (
@@ -518,6 +519,8 @@ class HostKVCache(abc.ABC):
         allocation_bytes, available_bytes = host_memory_preflight(
             self.get_mapping_lengths(), self.allocator, budget_device
         )
+        # A pending prefetch already holds this pool's memory.
+        available_bytes += host_pool_prefetch_bytes(allocation_bytes, self.allocator)
         if allocation_bytes > available_bytes:
             raise ValueError(
                 f"Not enough host memory available. Requesting "
