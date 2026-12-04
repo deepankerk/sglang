@@ -178,21 +178,93 @@ def _has_madv_populate_write() -> bool:
         probe.close()
 
 
+AUTO_HOST_PREFAULT_THREADS = 8
+
+
+def _available_cpus() -> int:
+    """CPUs this process may run on: its affinity, capped by a cgroup v2 CPU quota."""
+    try:
+        n = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        n = os.cpu_count() or 1
+    try:
+        with open("/sys/fs/cgroup/cpu.max") as f:
+            quota, period = f.read().split()[:2]
+        if quota != "max":
+            n = min(n, -(-int(quota) // int(period)))
+    except (OSError, ValueError):
+        pass
+    return max(n, 1)
+
+
+def host_prefault_threads() -> int:
+    """Threads that prefault a shared host mapping.
+
+    SGLANG_HICACHE_HOST_PREFAULT_THREADS wins when set; unset gives
+    min(8, available CPUs).
+    """
+    num_threads = envs.SGLANG_HICACHE_HOST_PREFAULT_THREADS.get()
+    if num_threads is None:
+        num_threads = min(AUTO_HOST_PREFAULT_THREADS, _available_cpus())
+    return max(num_threads, 1)
+
+
+def _prefault_ranges(alloc_bytes: int, num_threads: int) -> list[tuple[int, int]]:
+    # 2 MiB-aligned chunks, so no huge page straddles two threads.
+    chunk = max(HUGEPAGE_BYTES_2MB, -(-alloc_bytes // max(num_threads, 1)))
+    chunk = -(-chunk // HUGEPAGE_BYTES_2MB) * HUGEPAGE_BYTES_2MB
+    return [
+        (off, min(chunk, alloc_bytes - off)) for off in range(0, alloc_bytes, chunk)
+    ]
+
+
+def _run_on_ranges(fn, ranges: list[tuple[int, int]]) -> None:
+    # ctypes releases the GIL around libc calls, so the threads fault in parallel.
+    if len(ranges) == 1:
+        fn(ranges[0])
+        return
+    with ThreadPoolExecutor(max_workers=len(ranges)) as pool:
+        list(pool.map(fn, ranges))
+
+
 def _mmap_prefaulted(fileno: int, alloc_bytes: int, flags: int) -> mmap.mmap:
-    """mmap `alloc_bytes` with every page already faulted in and writable.
+    """mmap a new `alloc_bytes` mapping with every page faulted in and writable.
 
     cudaHostRegister has to pin real, pre-faulted pages, so these mappings can
-    never be handed back lazily. MAP_POPULATE and MADV_POPULATE_WRITE each give
-    that guarantee on their own, but asking for both makes the kernel walk the
-    whole mapping twice. Prefer the madvise, which additionally reports a
-    failure (e.g. ENOMEM) instead of leaving pages quietly unpopulated, and fall
-    back to MAP_POPULATE only where the kernel lacks it.
+    never be handed back lazily. MADV_POPULATE_WRITE gives that guarantee and
+    reports a failure (e.g. ENOMEM); it runs per chunk from
+    host_prefault_threads() threads. Where the kernel lacks it, MAP_POPULATE is
+    not used: it reports nothing and some kernels (e.g. gVisor) return without
+    faulting, which moves every fault into cudaHostRegister. The mapping is
+    instead touched by a chunked memset; it is new, so zeroing it is safe.
     """
-    if _has_madv_populate_write():
-        mm = mmap.mmap(fileno, alloc_bytes, flags=flags, prot=_PROT_RW)
-        mm.madvise(_MADV_POPULATE_WRITE)
-        return mm
-    return mmap.mmap(fileno, alloc_bytes, flags=flags | _MAP_POPULATE, prot=_PROT_RW)
+    has_populate_write = _has_madv_populate_write()
+    if _libc is None:
+        if has_populate_write:
+            mm = mmap.mmap(fileno, alloc_bytes, flags=flags, prot=_PROT_RW)
+            mm.madvise(_MADV_POPULATE_WRITE)
+            return mm
+        return mmap.mmap(
+            fileno, alloc_bytes, flags=flags | _MAP_POPULATE, prot=_PROT_RW
+        )
+
+    mm = mmap.mmap(fileno, alloc_bytes, flags=flags, prot=_PROT_RW)
+    base = ctypes.addressof(ctypes.c_char.from_buffer(mm))
+
+    def _fault(rng):
+        off, size = rng
+        if not has_populate_write:
+            _libc.memset(base + off, 0, size)
+        elif _libc.madvise(base + off, size, _MADV_POPULATE_WRITE) != 0:
+            errno = ctypes.get_errno()
+            raise OSError(errno, "madvise(MADV_POPULATE_WRITE): " + os.strerror(errno))
+
+    try:
+        _run_on_ranges(_fault, _prefault_ranges(alloc_bytes, host_prefault_threads()))
+    except BaseException:
+        mm.close()
+        raise
+    return mm
 
 
 def _mmap_private_parallel_prefaulted(alloc_bytes: int, num_threads: int) -> mmap.mmap:
@@ -217,21 +289,13 @@ def _mmap_private_parallel_prefaulted(alloc_bytes: int, num_threads: int) -> mma
     # Best effort: still correct on 4 KB pages if THP is disabled.
     _libc.madvise(base, alloc_bytes, _MADV_HUGEPAGE)
 
-    # Keep prefault chunks 2 MiB-aligned so no huge page straddles two threads.
-    chunk = max(HUGEPAGE_BYTES_2MB, -(-alloc_bytes // max(num_threads, 1)))
-    chunk = -(-chunk // HUGEPAGE_BYTES_2MB) * HUGEPAGE_BYTES_2MB
-    ranges = [
-        (off, min(chunk, alloc_bytes - off)) for off in range(0, alloc_bytes, chunk)
-    ]
-
     def _fault(rng):
         off, size = rng
-        # memset is faster than MADV_POPULATE_WRITE; ctypes releases the GIL.
+        # memset is faster than MADV_POPULATE_WRITE on private THP memory.
         _libc.memset(base + off, 0, size)
 
     try:
-        with ThreadPoolExecutor(max_workers=len(ranges)) as pool:
-            list(pool.map(_fault, ranges))
+        _run_on_ranges(_fault, _prefault_ranges(alloc_bytes, num_threads))
     except BaseException:
         mm.close()
         raise
