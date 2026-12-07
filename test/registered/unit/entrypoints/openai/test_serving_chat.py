@@ -1822,6 +1822,31 @@ class ServingChatTestCase(CustomTestCase):
                     self.assertEqual(adapted.text, "rendered prompt")
                     self.assertIsNone(adapted.input_ids)
 
+    def test_gemma4_text_chat_dispatches_single_bos(self):
+        self.tm.model_config.is_multimodal = True
+        self.tm.model_config.hf_config.architectures = [
+            "Gemma4ForConditionalGeneration"
+        ]
+        self.chat.is_gemma4 = True
+        self.chat.chat_encoding_spec = None
+        self.template_manager.chat_template_name = None
+        self.chat._tokenizer_auto_adds_specials = True
+        self.chat._prompt_text_round_trip_is_lossy = False
+        self.tm.tokenizer.bos_token_id = 2
+        processed = MessageProcessingResult(
+            prompt="<bos><start_of_turn>user",
+            prompt_ids=[2, 105, 9731],
+            image_data=None,
+            video_data=None,
+            audio_data=None,
+            modalities=[],
+            stop=[],
+        )
+        with patch.object(self.chat, "_process_messages", return_value=processed):
+            adapted, _ = self.chat._convert_to_internal_request(self.basic_req)
+        self.assertEqual(adapted.input_ids, [2, 105, 9731])
+        self.assertIsNone(adapted.text)
+
     def test_chat_applies_pd_header_overrides(self):
         request = ChatCompletionRequest(
             model="x",
