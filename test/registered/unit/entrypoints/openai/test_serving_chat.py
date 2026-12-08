@@ -415,6 +415,28 @@ class TestPythonChatTemplateSegments(CustomTestCase):
         )
         self.assertEqual(result.prompt_ids[-len(suffix) :], suffix)
 
+    def test_auto_tools_allow_reasoning_required_by_glm53_template(self):
+        self.chat.template_manager.reasoning_config = GLM53.reasoning_config
+        self.chat.reasoning_parser = GLM53.reasoning_parser
+        self.chat.tool_call_parser = GLM53.tool_call_parser
+        request = ChatCompletionRequest(
+            model="x",
+            messages=self.messages,
+            input_ids=[1],
+            tools=[_WEATHER_TOOL],
+            tool_choice="auto",
+            chat_template_kwargs={"enable_thinking": False},
+        )
+
+        result = self.chat._process_messages(request, is_multimodal=False)
+
+        self.assertTrue(result.require_reasoning)
+        kind, ebnf = result.tool_call_constraint
+        self.assertEqual(kind, "full_assistant_ebnf")
+        self.assertTrue(
+            _is_grammar_accept_string(Grammar.from_ebnf(ebnf), "Checking.</think>Sunny")
+        )
+
 
 class ServingChatTestCase(CustomTestCase):
     # ------------- common fixtures -------------

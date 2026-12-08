@@ -1841,13 +1841,15 @@ class OpenAIServingChat(OpenAIServingBase):
             enable_thinking = (request.chat_template_kwargs or {}).get(
                 "enable_thinking"
             )
+            grammar_thinking = enable_thinking is None or bool(enable_thinking)
+            if request.tool_choice == "auto":
+                # Always-on templates can require reasoning even with an explicit false.
+                grammar_thinking = grammar_thinking or thinking_mode
             parser = FunctionCallParser(effective_tools, self.tool_call_parser)
             tool_call_constraint = parser.get_structure_constraint(
                 request.tool_choice,
                 parallel_tool_calls=request.parallel_tool_calls,
-                thinking_mode=(
-                    True if enable_thinking is None else bool(enable_thinking)
-                ),
+                thinking_mode=grammar_thinking,
             )
 
         # Apply chat template and its stop strings
