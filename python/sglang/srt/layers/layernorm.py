@@ -170,6 +170,27 @@ else:
 logger = logging.getLogger(__name__)
 
 
+def rmsnorm_jit_prewarm_builders(inputs) -> list:
+    from sglang.kernels.ops.layernorm.norm import RMSNormMode, rmsnorm_jit_builders
+
+    model = inputs.model_config
+    width = getattr(model.hf_text_config, "hidden_size", 0)
+    if (
+        not _is_cuda
+        or model.dtype not in _JIT_RMSNORM_DTYPES
+        or not width
+        or not _jit_rmsnorm_family_available(width)
+        or is_batch_invariant_mode_enabled()
+        or get_exec().deterministic.rl_on_policy_target is not None
+    ):
+        return []
+    return [
+        builder
+        for mode in (RMSNormMode.PLAIN, RMSNormMode.FUSED_ADD)
+        for builder in rmsnorm_jit_builders(width, model.dtype, mode, False)[0]
+    ]
+
+
 if _is_npu:
     import torch_npu
     from sgl_kernel_npu.operators import norm as npu_norm_ops

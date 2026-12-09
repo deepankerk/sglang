@@ -178,14 +178,21 @@ def precompile_rmsnorm(
 ) -> RMSNormDispatch:
     """Build both schedules of a signature at once, so a token count seen for the first time
     (e.g. inside a CUDA graph capture) never compiles."""
+    builders, threshold = rmsnorm_jit_builders(dim, dtype, mode, cast_x_before_out_mul)
+    modules = parallel_compile(builders)
+    return RMSNormDispatch(modules[0], modules[-1], threshold)
+
+
+def rmsnorm_jit_builders(
+    dim: int, dtype: torch.dtype, mode: RMSNormMode, cast_x_before_out_mul: bool
+):
     decode, prefill, threshold = _schedule_rmsnorm(dim, dtype.itemsize, mode.fused_add)
-    modules = parallel_compile(
+    return [
         functools.partial(
             _jit_rmsnorm_module, dim, dtype, mode, cast_x_before_out_mul, s
         )
         for s in dict.fromkeys((decode, prefill))
-    )
-    return RMSNormDispatch(modules[0], modules[-1], threshold)
+    ], threshold
 
 
 @torch.compiler.assume_constant_result
