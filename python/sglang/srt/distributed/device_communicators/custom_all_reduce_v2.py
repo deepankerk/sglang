@@ -30,7 +30,7 @@ Their input tensors therefore do not require a VMM-backed caching allocator.
 
 import logging
 from contextlib import contextmanager
-from functools import cached_property
+from functools import cached_property, partial
 from typing import TYPE_CHECKING, Dict, List, NamedTuple, Optional, Tuple
 
 import torch
@@ -48,6 +48,7 @@ from sglang.kernels.ops.communication.all_reduce import (
 )
 from sglang.srt.distributed.parallel_state import in_the_same_node_as
 from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     is_in_tc_piecewise_cuda_graph,
 )
@@ -100,6 +101,21 @@ _DEFAULT_MAX_SIZE = envs.SGLANG_CUSTOM_ALL_REDUCE_V2_MAX_SIZE_KB.get() * 1024
 # tuned config and explicit constructor sizes (None = not forced)
 _FORCE_PULL_SIZE_KB = envs.SGLANG_FORCE_CUSTOM_ALL_REDUCE_V2_PULL_SIZE_KB.get()
 _FORCE_PUSH_SIZE_KB = envs.SGLANG_FORCE_CUSTOM_ALL_REDUCE_V2_PUSH_SIZE_KB.get()
+
+
+def custom_all_reduce_jit_prewarm_builders(inputs) -> list:
+    parallel = get_parallel()
+    if parallel.tp_size <= 1:
+        return []
+    comm = parallel.tp_group.ca_comm
+    dtype = inputs.model_config.dtype
+    if (
+        not isinstance(comm, CustomAllReduceV2)
+        or comm.disabled
+        or dtype not in SUPPORTED_DTYPES
+    ):
+        return []
+    return [partial(get_all_reduce_module, dtype, comm.world_size)]
 
 
 def _ceil_align(nbytes: int, align: int) -> int:

@@ -67,6 +67,10 @@ def _dsa_topk_enabled(inputs: JitPrewarmInputs) -> bool:
 
 PROVIDERS = (
     Provider(
+        "sglang.srt.distributed.device_communicators.custom_all_reduce_v2:custom_all_reduce_jit_prewarm_builders",
+        weight=12,
+    ),
+    Provider(
         "sglang.srt.mem_cache.pool_host.jit_kernels:hicache_jit_prewarm_builders",
         weight=10,
         enabled=_hicache_enabled,
