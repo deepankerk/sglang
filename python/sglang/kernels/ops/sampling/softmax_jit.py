@@ -113,12 +113,15 @@ def can_softmax(logits: torch.Tensor, out: Optional[torch.Tensor] = None) -> boo
     vec_size = _vec_size()
     _, vocab_size = logits.shape
     return (
-        0 < vocab_size <= _MAX_SUPPORTED_VOCAB_SIZE
-        and vocab_size % vec_size == 0
+        supports_softmax_vocab(vocab_size)
         and logits.stride(0) % vec_size == 0
         and logits.stride(1) == 1
         and logits.data_ptr() % (vec_size * logits.element_size()) == 0
     )
+
+
+def supports_softmax_vocab(vocab_size: int) -> bool:
+    return 0 < vocab_size <= _MAX_SUPPORTED_VOCAB_SIZE and vocab_size % _vec_size() == 0
 
 
 @cache_once
@@ -253,9 +256,9 @@ def _build_dispatch(
     tabulates the `_select_config` choice per row count."""
     # Build every candidate: the cost needs the occupancy its registers actually reach
     candidates = _candidates(vocab_size, threads_options)
-    keys = list(dict.fromkeys(module_key(c) for c in candidates))
-    mods = parallel_compile(functools.partial(build, *k, *extra_args) for k in keys)
-    built = dict(zip(keys, mods))
+    builders = _module_builders(candidates, module_key, build, *extra_args)
+    mods = parallel_compile(builders.values())
+    built = dict(zip(builders, mods, strict=True))
     occupancy = {}
     for c in candidates:
         occupancy[c] = built[module_key(c)].occupancy()
@@ -276,6 +279,26 @@ def _build_dispatch(
             configs.append(config)
     mods = [built[module_key(c)] for c in configs]
     return _SoftmaxModuleDispatch(max_rows, configs, mods)
+
+
+def _module_builders(candidates, module_key, build, *extra_args):
+    return {
+        key: functools.partial(build, *key, *extra_args)
+        for key in dict.fromkeys(map(module_key, candidates))
+    }
+
+
+def softmax_jit_builders(dtype: torch.dtype, vocab_size: int) -> list:
+    if dtype not in _INPUT_DTYPES or not supports_softmax_vocab(vocab_size):
+        return []
+    return list(
+        _module_builders(
+            _candidates(vocab_size, _THREADS_OPTIONS),
+            _module_key,
+            _jit_softmax_module,
+            dtype,
+        ).values()
+    )
 
 
 @cache_once

@@ -67,6 +67,11 @@ def _dsa_topk_enabled(inputs: JitPrewarmInputs) -> bool:
 
 PROVIDERS = (
     Provider(
+        "sglang.srt.layers.sampler:sampling_softmax_jit_prewarm_builders",
+        weight=20,
+        enabled=lambda inputs: getattr(inputs.model_config, "is_generation", False),
+    ),
+    Provider(
         "sglang.srt.mem_cache.pool_host.jit_kernels:hicache_jit_prewarm_builders",
         weight=10,
         enabled=_hicache_enabled,

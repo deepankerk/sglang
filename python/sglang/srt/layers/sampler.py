@@ -783,6 +783,30 @@ def register_sampler_backend(backend: str, factory: Callable[[], "Sampler"]) -> 
     _CUSTOM_SAMPLER_FACTORIES[backend] = factory
 
 
+def _uses_builtin_sampler(backend: Optional[str]) -> bool:
+    return backend not in _CUSTOM_SAMPLER_FACTORIES and (
+        backend is None or backend in BUILT_IN_SAMPLING_BACKENDS
+    )
+
+
+def sampling_softmax_jit_prewarm_builders(inputs) -> list:
+    from sglang.kernels.ops.sampling import _use_jit_softmax, softmax_jit
+
+    execution = get_exec()
+    backend = execution.kernel.sampling_backend
+    if (
+        not inputs.model_config.is_generation
+        or not _uses_builtin_sampler(backend)
+        or backend == "ascend"
+        or execution.deterministic.enable_deterministic_inference
+        or not _use_jit_softmax()
+    ):
+        return []
+    return softmax_jit.softmax_jit_builders(
+        torch.float32, inputs.model_config.vocab_size
+    )
+
+
 def create_sampler(backend: Optional[str] = None) -> "Sampler":
     """Create a sampler honoring custom backend registrations."""
 
@@ -797,7 +821,7 @@ def create_sampler(backend: Optional[str] = None) -> "Sampler":
             )
         return sampler
 
-    if backend is None or backend in BUILT_IN_SAMPLING_BACKENDS:
+    if _uses_builtin_sampler(backend):
         return Sampler()
 
     raise ValueError(
