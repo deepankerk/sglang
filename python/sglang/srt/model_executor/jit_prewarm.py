@@ -69,6 +69,7 @@ PROVIDERS = (
     Provider(
         "sglang.srt.layers.rotary_embedding.base:fused_rope_jit_prewarm_builders",
         weight=8,
+        enabled=lambda inputs: bool(getattr(inputs.model_config, "head_dim", None)),
     ),
     Provider(
         "sglang.srt.mem_cache.pool_host.jit_kernels:hicache_jit_prewarm_builders",

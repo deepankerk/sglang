@@ -32,7 +32,9 @@ class TestFusedRopeJitPrewarm(unittest.TestCase):
                 rope.apply_rope_with_cos_sin_cache_inplace,
                 create=True,
             ),
-            patch.object(rope, "apply_rope_inplace", rope.apply_rope_inplace.__wrapped__),
+            patch.object(
+                rope, "apply_rope_inplace", rope.apply_rope_inplace.__wrapped__
+            ),
             patch.object(rope, "_jit_fused_rope_module") as module,
         ):
             (builder,) = base.fused_rope_jit_prewarm_builders(inputs)
