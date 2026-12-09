@@ -48,10 +48,10 @@ from sglang.kernels.ops.communication.all_reduce import (
 )
 from sglang.srt.distributed.parallel_state import in_the_same_node_as
 from sglang.srt.environ import envs
-from sglang.srt.runtime_context import get_parallel
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     is_in_tc_piecewise_cuda_graph,
 )
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_hip
 from sglang.srt.utils.cuda_vmm_utils import (
     VmmGraphInputManager,

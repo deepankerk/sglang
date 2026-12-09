@@ -69,6 +69,10 @@ PROVIDERS = (
     Provider(
         "sglang.srt.distributed.device_communicators.custom_all_reduce_v2:custom_all_reduce_jit_prewarm_builders",
         weight=12,
+        enabled=lambda inputs: (
+            getattr(inputs.model_config, "dtype", None)
+            in (torch.bfloat16, torch.float16, torch.float32)
+        ),
     ),
     Provider(
         "sglang.srt.mem_cache.pool_host.jit_kernels:hicache_jit_prewarm_builders",
