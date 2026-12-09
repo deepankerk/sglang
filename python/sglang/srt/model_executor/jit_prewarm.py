@@ -67,6 +67,10 @@ def _dsa_topk_enabled(inputs: JitPrewarmInputs) -> bool:
 
 PROVIDERS = (
     Provider(
+        "sglang.srt.layers.rotary_embedding.base:fused_rope_jit_prewarm_builders",
+        weight=8,
+    ),
+    Provider(
         "sglang.srt.mem_cache.pool_host.jit_kernels:hicache_jit_prewarm_builders",
         weight=10,
         enabled=_hicache_enabled,

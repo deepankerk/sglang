@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from functools import partial
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union
 
 import torch
@@ -88,6 +89,45 @@ if _is_xpu:
 _XPU_ROTARY_EMBEDDING_HEAD_SIZES = (32, 64, 96, 128, 256)
 
 
+def _uses_cuda_fused_rope(head_size: int) -> bool:
+    return _is_cuda and head_size in (64, 128, 256, 512)
+
+
+def fused_rope_jit_prewarm_builders(inputs) -> list:
+    from sglang.kernels.ops.attention.rope import _jit_fused_rope_module
+
+    model = inputs.model_config
+    config = model.hf_text_config
+    if (
+        model.model_impl not in ("auto", "sglang")
+        or not model.hf_config.architectures
+        or model.hf_config.architectures[0] != "LlamaForCausalLM"
+        or model.dtype not in (torch.bfloat16, torch.float16)
+        or not _uses_cuda_fused_rope(model.head_dim)
+    ):
+        return []
+    scaling = getattr(config, "rope_parameters", None)
+    if scaling is None:
+        scaling = getattr(config, "rope_scaling", None)
+    if scaling and (
+        scaling.get("rope_type", scaling.get("type")) not in ("default", "llama3")
+        or any(key in scaling for key in ("mrope_section", "use_fope"))
+    ):
+        return []
+    rope_dim = int(model.head_dim * getattr(config, "partial_rotary_factor", 1.0))
+    if rope_dim <= 0 or rope_dim % 16:
+        return []
+    return [
+        partial(
+            _jit_fused_rope_module,
+            getattr(config, "rope_is_neox_style", True),
+            rope_dim,
+            model.dtype,
+            model.dtype,
+        )
+    ]
+
+
 class RotaryEmbedding(BaseFusedOp):
     """Original rotary positional embedding."""
 
@@ -125,7 +165,7 @@ class RotaryEmbedding(BaseFusedOp):
             cache = cache.to(dtype)
 
         if (
-            (not (_is_cuda) or self.head_size not in [64, 128, 256, 512])
+            not _uses_cuda_fused_rope(self.head_size)
             and not (_is_cpu)
             and not (_is_xpu)
             and not (_is_npu)
