@@ -33,6 +33,7 @@ from sglang.srt.mem_cache.pool_host.common import (
     get_storage_page_align,
     make_kernel_ptr_table,
 )
+from sglang.srt.mem_cache.pool_host.layout import KVPoolLayout
 from sglang.srt.platforms import current_platform
 from sglang.srt.utils import is_cuda, is_hip, is_xpu
 
@@ -204,12 +205,15 @@ class DSAIndexerPoolHost(HostKVCache):
         # Each index page is one row for the transfer kernels, so the row size
         # is the page stride, not a per-token size.
         # Direct IO never calls the JIT kernels, so do not build them.
+        self.pool_layout = KVPoolLayout.for_dsa_indexer(
+            page_stride_bytes=self.indexer_page_stride_size
+            * self.indexer_dtype.itemsize,
+        )
         self.can_use_jit = (
             self.io_backend == "kernel"
             and (_is_cuda or _is_hip)
             and can_use_hicache_jit_kernel(
-                element_size=self.indexer_page_stride_size
-                * self.indexer_dtype.itemsize,
+                element_size=self.pool_layout.row_bytes,
             )
         )
         self._init_write_back_staging_buffers()
@@ -329,7 +333,7 @@ class DSAIndexerPoolHost(HostKVCache):
             return
 
         self.can_use_write_back_jit = _is_cuda and can_use_write_back_jit_kernel(
-            element_size=self.indexer_page_stride_size * self.indexer_dtype.itemsize,
+            element_size=self.pool_layout.write_back_row_bytes[0],
         )
         staging_page_capacity = min(
             self.indexer_page_num, _WRITE_BACK_STAGING_PAGE_CHUNK

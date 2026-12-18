@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import logging
+from functools import cache, partial
 from typing import TYPE_CHECKING
 
+import msgspec
 import torch
 
 from sglang.kernels.arch import current_arch
@@ -159,6 +161,93 @@ def use_hicache_tma_kernel(
     return bool(module.fits_device(torch.cuda.current_device()))
 
 
+class HiCacheJitKernel(msgspec.Struct, frozen=True):
+    """The `cache_once` key of one HiCache JIT module."""
+
+    kind: str  # "tma" | "register" | "staged" | "page_unified" | "page_unified_write_back"
+    element_size: int = 0
+    unroll: int = 0
+    block_quota: int = 0
+    is_mla: bool = False
+
+
+def select_hicache_jit_kernel(
+    *,
+    kind: str,  # "load" | "write_back" | "page_unified_load" | "page_unified_write_back"
+    element_size: int,
+    page_size: int | None = None,
+    unroll: int | None = None,
+    block_quota: int | None = None,
+    is_mla: bool = False,
+    sm90: bool | None = None,
+    hip: bool | None = None,
+) -> HiCacheJitKernel | None:
+    """Return the JIT module key a host pool loads for `kind` transfers."""
+    hip = _is_hip if hip is None else hip
+    if sm90 is None:
+        sm90 = not hip and current_arch().is_sm_at_least(9)
+    tma_ok = not hip and sm90 and element_size % 16 == 0
+    if kind == "load":
+        if tma_ok and (
+            page_size is None
+            or page_size % hicache_tma_rows_per_chunk(element_size) == 0
+        ):
+            return HiCacheJitKernel("tma", block_quota=block_quota or TMA_BLOCK_QUOTA)
+        unroll = unroll or _default_unroll(element_size)
+        if not _tiles_across_lanes(element_size, unroll):
+            return None
+        return HiCacheJitKernel(
+            "register", element_size, unroll, block_quota or DEFAULT_BLOCK_QUOTA
+        )
+    if element_size <= 0 or element_size % 16 != 0:
+        return None
+    if kind == "write_back":
+        return HiCacheJitKernel(
+            "staged",
+            element_size,
+            unroll or _default_unroll(element_size),
+            block_quota or DEFAULT_BLOCK_QUOTA,
+        )
+    if kind == "page_unified_load":
+        if tma_ok and element_size <= TMA_STAGE_BYTES:
+            return HiCacheJitKernel("tma", block_quota=block_quota or TMA_BLOCK_QUOTA)
+        return HiCacheJitKernel(
+            "page_unified", element_size, block_quota=block_quota or DEFAULT_BLOCK_QUOTA
+        )
+    if kind == "page_unified_write_back":
+        return HiCacheJitKernel("page_unified_write_back", element_size, is_mla=is_mla)
+    raise ValueError(f"Unknown HiCache JIT kernel kind {kind!r}")
+
+
+def build_hicache_jit_kernel(key: HiCacheJitKernel) -> Module:
+    if key.kind == "tma":
+        return _jit_hicache_tma_module(block_quota=key.block_quota)
+    if key.kind == "register":
+        return _jit_hicache_module(
+            element_size=key.element_size,
+            unroll=key.unroll,
+            block_quota=key.block_quota,
+        )
+    if key.kind == "staged":
+        return _jit_hicache_staged_module(
+            element_size=key.element_size,
+            unroll=key.unroll,
+            block_quota=key.block_quota,
+        )
+    if key.kind == "page_unified":
+        return _jit_hicache_page_unified_module(
+            element_size=key.element_size, block_quota=key.block_quota
+        )
+    if key.kind == "page_unified_write_back":
+        return _jit_page_unified_write_back(key.element_size, is_mla=key.is_mla)
+    raise ValueError(f"Unknown HiCache JIT kernel {key}")
+
+
+@cache
+def hicache_warmup_builder(key: HiCacheJitKernel):
+    return partial(build_hicache_jit_kernel, key)
+
+
 def can_use_hicache_jit_kernel(
     *,
     element_size: int,
@@ -167,23 +256,27 @@ def can_use_hicache_jit_kernel(
     page_size: int | None = None,
 ) -> bool:
     logger = logging.getLogger(__name__)
-    if use_hicache_tma_kernel(
+    args = dict(
+        kind="load",
         element_size=element_size,
-        block_quota=block_quota or TMA_BLOCK_QUOTA,
         page_size=page_size,
-    ):
-        return True
-    unroll = unroll or _default_unroll(element_size)
-    if not _tiles_across_lanes(element_size, unroll):
+        unroll=unroll,
+        block_quota=block_quota,
+    )
+    key = select_hicache_jit_kernel(**args)
+    if key is not None and key.kind == "tma":
+        if use_hicache_tma_kernel(
+            element_size=element_size,
+            block_quota=key.block_quota,
+            page_size=page_size,
+        ):
+            return True
+        key = select_hicache_jit_kernel(**args, sm90=False)
+    if key is None:
         logger.warning(f"Unsupported {element_size = } for JIT HiCache kernel")
         return False
     try:
-        block_quota = block_quota or DEFAULT_BLOCK_QUOTA
-        _jit_hicache_module(
-            element_size=element_size,
-            unroll=unroll,
-            block_quota=block_quota,
-        )
+        build_hicache_jit_kernel(key)
         return True
     except Exception as e:
         logger.warning(f"Failed to load JIT HiCache kernel: {e}")
@@ -197,17 +290,17 @@ def can_use_write_back_jit_kernel(
     block_quota: int | None = None,  # can be tuned for less interference
 ) -> bool:
     logger = logging.getLogger(__name__)
-    if element_size % 16 != 0:
+    key = select_hicache_jit_kernel(
+        kind="write_back",
+        element_size=element_size,
+        unroll=unroll,
+        block_quota=block_quota,
+    )
+    if key is None:
         logger.warning(f"Unsupported {element_size = } for staged JIT HiCache kernel")
         return False
     try:
-        unroll = unroll or _default_unroll(element_size)
-        block_quota = block_quota or DEFAULT_BLOCK_QUOTA
-        _jit_hicache_staged_module(
-            element_size=element_size,
-            unroll=unroll,
-            block_quota=block_quota,
-        )
+        build_hicache_jit_kernel(key)
         return True
     except Exception as e:
         logger.warning(f"Failed to load staged JIT HiCache kernel: {e}")

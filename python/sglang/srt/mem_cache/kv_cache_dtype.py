@@ -118,6 +118,9 @@ def configure_kv_cache_dtype(
     kv_cache_dtype_str = server_args_kv_cache_dtype
     if server_args_kv_cache_dtype == "auto":
         kv_cache_quant_algo = getattr(quant_config, "kv_cache_quant_algo", None)
+        if kv_cache_quant_algo is None and model_config is not None:
+            quant_hf_config = model_config._parse_quant_hf_config() or {}
+            kv_cache_quant_algo = quant_hf_config.get("kv_cache_quant_algo")
         if (
             isinstance(kv_cache_quant_algo, str)
             and kv_cache_quant_algo.upper() == "FP8"

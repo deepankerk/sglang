@@ -1699,10 +1699,15 @@ class ModelRunner:
         )
         from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
         from sglang.srt.layers.sampler import prewarm_sampling_argmax
+        from sglang.srt.mem_cache.pool_host.layout import (
+            prewarm_hicache_transfer_kernels,
+        )
 
+        self.configure_kv_cache_dtype()
         DSATopKBackend.prewarm(self)
         prewarm_dsa_metadata_copy(self)
         prewarm_sampling_argmax(self)
+        prewarm_hicache_transfer_kernels(self)
         try:
             with self._load_format_scope(draft_load_format), self.model_context():
                 loaded = load_model_with_memory_saver(
@@ -1982,6 +1987,12 @@ class ModelRunner:
 
     def configure_kv_cache_dtype(self):
         spec_algorithm = getattr(self, "spec_algorithm", None)
+        model_config = getattr(self, "model_config", None)
+        model_dtype = (
+            self.dtype
+            if hasattr(self, "dtype")
+            else (model_config.dtype if model_config is not None else torch.bfloat16)
+        )
         # Backends read this runner's own label, not get_model().kv_cache_dtype:
         # a draft runner does not publish its args, so that would be the target's.
         self.kv_cache_dtype_str, self.kv_cache_dtype = (
@@ -1990,7 +2001,7 @@ class ModelRunner:
                 quant_config=getattr(
                     getattr(self, "model", None), "quant_config", None
                 ),
-                model_dtype=getattr(self, "dtype", torch.bfloat16),
+                model_dtype=model_dtype,
                 is_draft_worker=getattr(self, "is_draft_worker", False),
                 is_dflash=(
                     spec_algorithm.is_dflash_family()
@@ -1999,7 +2010,7 @@ class ModelRunner:
                 ),
                 speculative_draft_attention_backend=self.draft_attention_backend,
                 speculative_draft_kv_cache_dtype=get_spec().speculative_draft_kv_cache_dtype,
-                model_config=getattr(self, "model_config", None),
+                model_config=model_config,
             )
         )
 
