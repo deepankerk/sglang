@@ -188,6 +188,18 @@ def precompile_rmsnorm(
     return RMSNormDispatch(modules[0], modules[-1], threshold)
 
 
+@functools.cache
+def rmsnorm_warmup_builder(
+    dim: int,
+    dtype: torch.dtype,
+    mode: RMSNormMode,
+    cast_x_before_out_mul: bool,
+):
+    return functools.partial(
+        precompile_rmsnorm, dim, dtype, mode, cast_x_before_out_mul
+    )
+
+
 @torch.compiler.assume_constant_result
 @cache_once
 def can_use_fused_inplace_qknorm(head_dim: int, dtype: torch.dtype) -> bool:

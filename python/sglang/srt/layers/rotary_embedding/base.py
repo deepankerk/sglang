@@ -169,6 +169,25 @@ class RotaryEmbedding(BaseFusedOp):
                 disable=_is_npu,
             )(apply_rotary_emb)
         self.position_cos, self.position_sin = None, None
+        self._maybe_prewarm_jit()
+
+    def _maybe_prewarm_jit(self) -> None:
+        if not _is_cuda or self._force_native:
+            return
+        from sglang.kernels.jit import warmup
+        from sglang.kernels.ops.attention.rope import (
+            _jit_rotary_embedding_module,
+            fused_rope_warmup_builder,
+        )
+
+        if self.use_fallback_kernel:
+            warmup.submit(_jit_rotary_embedding_module)
+        elif self.dtype in (torch.bfloat16, torch.float16):
+            warmup.submit(
+                fused_rope_warmup_builder(
+                    self.is_neox_style, self.rotary_dim, self.dtype, self.dtype
+                )
+            )
 
     def can_fuse_kv_store(self, head_dim: int) -> bool:
         """Whether forward() can also write K/V for heads of this size (fused_set_kv_buffer_arg)."""

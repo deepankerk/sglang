@@ -140,6 +140,9 @@ if _is_hip:
     except ImportError:
         _has_rocm_triton_gemma_rms_norm = False
 
+# The JIT rmsnorm family is tuned on SM100 (B200 / B300); other archs keep flashinfer.
+_JIT_RMSNORM_DTYPES = (torch.bfloat16, torch.float16)
+
 if _is_cuda:
     from sglang.kernels.ops.layernorm.norm import (
         fused_add_rmsnorm as _jit_fused_add_rmsnorm,
@@ -153,15 +156,15 @@ if _is_cuda:
     from sglang.kernels.ops.layernorm.norm import rmsnorm as _jit_rmsnorm
     from sglang.kernels.ops.layernorm.norm import rmsnorm_quant as _jit_rmsnorm_quant
 
-    # The JIT rmsnorm family is tuned on SM100 (B200 / B300); other archs keep flashinfer.
-    _JIT_RMSNORM_DTYPES = (torch.bfloat16, torch.float16)
-
     def _jit_rmsnorm_family_available(hidden_size: int) -> bool:
         return is_sm100_supported() and _is_supported_jit_rmsnorm_hidden_size(
             hidden_size
         )
 
 else:
+
+    def _is_supported_jit_rmsnorm_hidden_size(hidden_size: int) -> bool:
+        return False
 
     def _jit_rmsnorm_family_available(hidden_size: int) -> bool:
         return False
@@ -505,6 +508,40 @@ class RMSNorm(BaseFusedOp):
             self._forward_method = self.forward_aiter
         if force_native:
             self._forward_method = self.forward_native
+        self._maybe_prewarm_jit(force_native=force_native)
+
+    def _maybe_prewarm_jit(self, *, force_native: bool) -> None:
+        if (
+            not _is_cuda
+            or force_native
+            or self.fp32_residual
+            or self.variance_size_override is not None
+            or self.weight.dtype not in _JIT_RMSNORM_DTYPES
+            or is_batch_invariant_mode_enabled()
+        ):
+            return
+        supported = (
+            _is_supported_jit_rmsnorm_hidden_size(self.hidden_size)
+            if self.cast_x_before_out_mul
+            else self.use_jit_rmsnorm
+        )
+        if not supported:
+            return
+        from sglang.kernels.jit import warmup
+        from sglang.kernels.ops.layernorm.norm import (
+            RMSNormMode,
+            rmsnorm_warmup_builder,
+        )
+
+        for mode in (RMSNormMode.PLAIN, RMSNormMode.FUSED_ADD):
+            warmup.submit(
+                rmsnorm_warmup_builder(
+                    self.hidden_size,
+                    self.weight.dtype,
+                    mode,
+                    self.cast_x_before_out_mul,
+                )
+            )
 
     def _batch_invariant_add_rms_norm(
         self,

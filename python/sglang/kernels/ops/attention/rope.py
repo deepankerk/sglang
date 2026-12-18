@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cache, partial
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -72,6 +73,13 @@ def _jit_fused_rope_module(
             ("run_rope_store", f"FusedRopeKernel<{args}>::run_fused"),
         ],
     )
+
+
+@cache
+def fused_rope_warmup_builder(
+    is_neox: bool, rope_dim: int, dtype: torch.dtype, q_dtype: torch.dtype
+):
+    return partial(_jit_fused_rope_module, is_neox, rope_dim, dtype, q_dtype)
 
 
 @register_custom_op(
