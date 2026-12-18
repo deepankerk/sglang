@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import enum
+from functools import cache, partial
 from typing import TYPE_CHECKING, List, Tuple
 
 import torch
@@ -250,6 +251,11 @@ def get_all_reduce_module(dtype: torch.dtype, world_size: int) -> Module:
         cuda_wrappers=wrappers,
         extra_cuda_cflags=flags,
     )
+
+
+@cache
+def all_reduce_warmup_builder(dtype: torch.dtype, world_size: int):
+    return partial(get_all_reduce_module, dtype, world_size)
 
 
 @debug_kernel_api

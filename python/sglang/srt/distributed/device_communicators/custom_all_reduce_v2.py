@@ -37,12 +37,14 @@ import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
+from sglang.kernels.jit import warmup
 from sglang.kernels.kernel_api_logging import _KERNEL_API_LOG_LEVEL
 from sglang.kernels.ops.communication.all_reduce import (
     SUPPORTED_DTYPES,
     AllReduceAlgo,
     Communicator,
     IPCManager,
+    all_reduce_warmup_builder,
     custom_all_reduce,
     custom_all_reduce_rmsnorm,
     get_all_reduce_module,
@@ -944,6 +946,20 @@ class CustomAllReduceV2:
 
     def __del__(self):
         self.close()
+
+
+def prewarm_custom_all_reduce(tp_group, dtype: torch.dtype, *, device: str) -> None:
+    """Queue the CustomAllReduceV2 JIT module during distributed init."""
+    if (
+        device != "cuda"
+        or tp_group.world_size <= 1
+        or not tp_group.use_custom_allreduce
+        or not isinstance(tp_group.ca_comm, CustomAllReduceV2)
+        or tp_group.ca_comm.disabled
+        or dtype not in SUPPORTED_DTYPES
+    ):
+        return
+    warmup.submit(all_reduce_warmup_builder(dtype, tp_group.world_size))
 
 
 def can_use_custom_all_reduce_v2(

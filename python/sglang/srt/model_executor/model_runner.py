@@ -1610,6 +1610,13 @@ class ModelRunner:
         # so keep the PP group it was built with; read every other placement
         # value from the context where it is used.
         self.pp_group = get_parallel().pp_group
+        from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+            prewarm_custom_all_reduce,
+        )
+
+        prewarm_custom_all_reduce(
+            get_parallel().tp_group, self.model_config.dtype, device=self.device
+        )
 
     def maybe_warmup_bf16_gemms(self):
         """Load cuBLASLt's kernel libraries, which CUDA_MODULE_LOADING=EAGER does not
